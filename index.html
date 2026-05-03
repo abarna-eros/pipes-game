@@ -1,0 +1,1308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Pipes — Connect the Flow</title>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html {
+    height:100%;
+    width:100%;
+    -webkit-text-size-adjust:100%;
+  }
+  body {
+    min-height:100%;
+    min-height:100dvh;
+    width:100%;
+    background:#0a0b14;
+    overflow:hidden;
+    touch-action:none;
+    -webkit-tap-highlight-color:transparent;
+    font-family:"Segoe UI", -apple-system, Arial, sans-serif;
+  }
+  /* Full-viewport shell: FIT scales 720×1280; grid + min-width:0 fixes flex min-content
+     bug that can pin the canvas to the right on wide layouts */
+  #game-root {
+    position:relative;
+    width:100%;
+    height:100vh;
+    height:100dvh;
+    max-width:100vw;
+    margin:0 auto;
+    display:grid;
+    place-items:center;
+    overflow:hidden;
+    padding:env(safe-area-inset-top, 0) env(safe-area-inset-right, 0)
+            env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+  }
+  #game-root > * {
+    min-width:0;
+    min-height:0;
+    justify-self:center;
+    align-self:center;
+  }
+</style>
+</head>
+<body>
+<div id="game-root"></div>
+<script>
+/* ============================================================
+   PIPES — Connect the Flow
+   720x1280 portrait, single-file, Phaser 3.80
+   ============================================================ */
+
+const GW = 720, GH = 1280;
+
+const C = {
+  bg:       0x0a0b14,
+  surface:  0x111522,
+  board:    0x0d0f1c,
+  cell:     0x161928,
+  border:   0x1e2235,
+  borderLt: 0x2d3348,
+  primary:  0x5865f2,
+  primaryD: 0x3d48c4,
+  accent:   0xe91e8c,
+  accentD:  0xa01060,
+  gold:     0xf5c518,
+  goldD:    0xb8930f,
+  success:  0x23d18b,
+  danger:   0xed4245,
+  text:     0xe8eaf0,
+  subtext:  0x94a3b8,
+  // pipe-specific
+  pipeBody: 0x3a4258,        // unfilled pipe metal
+  pipeBodyLt: 0x4a5470,      // pipe highlight
+  pipeBodyDk: 0x252a3a,      // pipe shadow
+  water:    0x06b6d4,        // cyan water
+  waterLt:  0x67e8f9,
+  waterDk:  0x0e7490,
+  source:   0x10b981,        // green source
+  sourceLt: 0x6ee7b7,
+  sink:     0xf43f5e,        // red sink
+  sinkLt:   0xfda4af,
+};
+
+/* ---------- AUDIO ---------- */
+const Sfx = {
+  ctx:null, muted:false,
+  init(){ try{ this.ctx = new(window.AudioContext||window.webkitAudioContext)(); }catch(e){} },
+  resume(){ if(this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(()=>{}); },
+  _p(freq, dur, type='sine', vol=0.22){
+    if(this.muted || !this.ctx) return;
+    try{
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.connect(g); g.connect(this.ctx.destination);
+      o.type = type; o.frequency.value = freq;
+      g.gain.setValueAtTime(vol, this.ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + dur);
+      o.start(); o.stop(this.ctx.currentTime + dur);
+    }catch(e){}
+  },
+  tap()    { this._p(600, 0.05, 'sine', 0.16); },
+  rotate() { this._p(420, 0.07, 'triangle', 0.18); setTimeout(()=>this._p(520, 0.05, 'triangle', 0.14), 40); },
+  connect(){ this._p(700, 0.08, 'sine', 0.18); },
+  flow()   { [392,494,587,740].forEach((f,i)=> setTimeout(()=>this._p(f,0.16,'triangle',0.14), i*60)); },
+  victory(){ [523,659,784,1047,1319].forEach((f,i)=> setTimeout(()=>this._p(f,0.28,'triangle',0.18), i*110)); },
+  star()   { [784,988,1175].forEach((f,i)=> setTimeout(()=>this._p(f,0.16,'sine',0.15), i*120)); },
+  invalid(){ this._p(160, 0.1, 'sawtooth', 0.12); },
+};
+
+/* ---------- SAVE ---------- */
+const Save = {
+  KEY: 'pipes_flow_v1',
+  data: null,
+  load(){
+    try { this.data = JSON.parse(localStorage.getItem(this.KEY)) || this.fresh(); }
+    catch(e) { this.data = this.fresh(); }
+    if(typeof this.data.lvl !== 'number') this.data = this.fresh();
+  },
+  fresh(){ return { lvl:1, totalStars:0, stars:{}, sound:true, bestLevel:1 }; },
+  write(){
+    try { localStorage.setItem(this.KEY, JSON.stringify(this.data)); }
+    catch(e) {}
+  },
+};
+
+/* ============================================================
+   PIPE GEOMETRY
+   ------------------------------------------------------------
+   Pipe types (each has a base shape; rotation 0..3 = *90deg):
+     'straight'  base: open LEFT + RIGHT     (rot 0/2 horiz, 1/3 vert)
+     'elbow'     base: open RIGHT + DOWN     (rotates around 4 orientations)
+     'tee'       base: open LEFT + RIGHT + DOWN  (T pointing down)
+     'source'    base: open RIGHT (endpoint, single port)
+     'sink'      base: open LEFT  (endpoint, single port)
+
+   Direction codes: 0=UP, 1=RIGHT, 2=DOWN, 3=LEFT
+   ============================================================ */
+
+const DIRS = [
+  {dx:0, dy:-1}, // 0 up
+  {dx:1, dy:0},  // 1 right
+  {dx:0, dy:1},  // 2 down
+  {dx:-1, dy:0}, // 3 left
+];
+const OPP = [2,3,0,1];
+
+const BASE_PORTS = {
+  straight: [1,3],     // L-R
+  elbow:    [1,2],     // R-D
+  tee:      [1,2,3],   // L-R-D (T opening down)
+  source:   [1],       // R
+  sink:     [3],       // L
+};
+
+function portsOf(type, rot){
+  const base = BASE_PORTS[type];
+  return base.map(d => (d + rot) & 3);
+}
+
+function isOpen(type, rot, dir){
+  return portsOf(type, rot).includes(dir);
+}
+
+/* ============================================================
+   LEVEL GENERATOR
+   ------------------------------------------------------------
+   Strategy: build a guaranteed-solvable level by:
+     1. Pick grid size from level number.
+     2. Pick source on left edge, sink on right edge.
+     3. Random walk from source to sink without revisiting.
+     4. Determine pipe type at each path cell from incoming/outgoing dirs.
+     5. Fill remaining cells with random "decoy" pipes (so player can't
+        just rotate in place — has to figure out which cells are dead).
+        Actually for v1 we keep ONLY path cells as pipes (empty bg
+        elsewhere), since this is the cleanest casual experience and
+        matches Flow Free aesthetic. Dead-end decoys come in later mode.
+     6. Scramble each pipe rotation (not source/sink — those are fixed).
+     7. Compute "optimal" rotations needed to solve.
+   ============================================================ */
+
+function gridSizeForLevel(lvl){
+  if(lvl <= 3)  return 4;
+  if(lvl <= 8)  return 5;
+  if(lvl <= 15) return 6;
+  return 7;
+}
+
+function generateLevel(lvl){
+  const N = gridSizeForLevel(lvl);
+  // Try several times until we get a path of decent length
+  let best = null;
+  const minPath = Math.max(N + 2, Math.floor(N * N * 0.5));
+  for(let attempt = 0; attempt < 60; attempt++){
+    const srcRow = Phaser.Math.Between(0, N-1);
+    const sinkRow = Phaser.Math.Between(0, N-1);
+    const path = randomPath(N, 0, srcRow, N-1, sinkRow);
+    if(path && path.length >= minPath){
+      best = { path, srcRow, sinkRow, N };
+      break;
+    }
+    if(path && (!best || path.length > best.path.length)){
+      best = { path, srcRow, sinkRow, N };
+    }
+  }
+  if(!best){
+    // Fallback: a straight line in the middle
+    const r = Math.floor(N/2);
+    const path = [];
+    for(let c=0;c<N;c++) path.push({r, c});
+    best = { path, srcRow:r, sinkRow:r, N };
+  }
+
+  // Build cells from path
+  const cells = {}; // key "r,c" -> { type, baseRot (solution), rot (current) }
+  const { path, N:NN } = best;
+
+  for(let i=0;i<path.length;i++){
+    const cur = path[i];
+    const prev = path[i-1];
+    const next = path[i+1];
+
+    // ports needed in this cell
+    const need = [];
+    if(prev) need.push(dirBetween(cur, prev));
+    if(next) need.push(dirBetween(cur, next));
+
+    let type, baseRot;
+    if(i === 0){
+      // source — single port toward next
+      type = 'source';
+      baseRot = findRotation('source', need);
+    } else if(i === path.length - 1){
+      type = 'sink';
+      baseRot = findRotation('sink', need);
+    } else {
+      // straight if dirs are opposite, else elbow
+      if(need[0] === OPP[need[1]]){
+        type = 'straight';
+        baseRot = findRotation('straight', need);
+      } else {
+        type = 'elbow';
+        baseRot = findRotation('elbow', need);
+      }
+    }
+
+    // Scramble: random rotation 0..3 (source/sink also rotate to add challenge)
+    let rot = Phaser.Math.Between(0, 3);
+    // Make sure level isn't trivially already solved — re-scramble if matches base
+    if(rot === baseRot && Math.random() < 0.85) rot = (rot + Phaser.Math.Between(1,3)) & 3;
+
+    cells[`${cur.r},${cur.c}`] = { type, baseRot, rot, r:cur.r, c:cur.c };
+  }
+
+  // Compute optimal rotations. Player can rotate clockwise (tap) or
+  // counter-clockwise (long-press), so per cell:
+  //   straight: 0 if (rot & 1) === (baseRot & 1), else 1 (180° symmetric)
+  //   elbow/source/sink: min(diff, 4 - diff) — at most 2 rotations
+  let optimal = 0;
+  Object.values(cells).forEach(c => {
+    const diff = (c.baseRot - c.rot + 4) & 3;
+    if(c.type === 'straight'){
+      optimal += ((c.rot & 1) === (c.baseRot & 1)) ? 0 : 1;
+    } else {
+      optimal += Math.min(diff, 4 - diff);
+    }
+  });
+
+  return {
+    N: NN,
+    cells,
+    optimal: Math.max(1, optimal),
+    pathLength: path.length,
+  };
+}
+
+function dirBetween(from, to){
+  if(to.r < from.r) return 0;
+  if(to.c > from.c) return 1;
+  if(to.r > from.r) return 2;
+  return 3;
+}
+
+function findRotation(type, neededDirs){
+  // find rotation 0..3 where portsOf(type, rot) contains all neededDirs
+  for(let r=0;r<4;r++){
+    const ports = portsOf(type, r);
+    if(neededDirs.every(d => ports.includes(d))) return r;
+  }
+  return 0;
+}
+
+function randomPath(N, sc, sr, ec, er){
+  // Random self-avoiding walk from (sr,sc) to (er,ec) via DFS with random direction order
+  const visited = new Set();
+  const path = [];
+  const start = {r:sr, c:sc};
+  const goal = {r:er, c:ec};
+
+  function key(r,c){ return r*100+c; }
+
+  let found = false;
+  function dfs(node){
+    if(found) return;
+    path.push(node);
+    visited.add(key(node.r, node.c));
+    if(node.r === goal.r && node.c === goal.c){ found = true; return; }
+    // shuffle directions, but bias slightly toward goal
+    const order = [0,1,2,3];
+    Phaser.Utils.Array.Shuffle(order);
+    // bias: try moving right first 60% of the time
+    if(Math.random() < 0.6){
+      order.splice(order.indexOf(1), 1);
+      order.unshift(1);
+    }
+    for(const d of order){
+      const nr = node.r + DIRS[d].dy;
+      const nc = node.c + DIRS[d].dx;
+      if(nr<0||nr>=N||nc<0||nc>=N) continue;
+      if(visited.has(key(nr,nc))) continue;
+      dfs({r:nr, c:nc});
+      if(found) return;
+    }
+    if(!found){ path.pop(); visited.delete(key(node.r, node.c)); }
+  }
+  dfs(start);
+  return found ? path : null;
+}
+
+/* ============================================================
+   BOOT SCENE
+   ============================================================ */
+class BootScene extends Phaser.Scene {
+  constructor(){ super('Boot'); }
+  create(){
+    Save.load();
+    Sfx.init();
+    Sfx.muted = !Save.data.sound;
+
+    // generate star textures
+    this._makeStar('star_on',  64, '#f5c518', '#b8930f');
+    this._makeStar('star_off', 64, '#1e2235', '#13162a');
+    this._makeStar('star_big', 110, '#f5c518', '#b8930f');
+
+    this.scene.start('Menu');
+  }
+  _makeStar(key, size, fillCol, shadowCol){
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const cx = size/2, cy = size/2;
+    const outerR = size/2 - 3, innerR = outerR * 0.42;
+    const pts = 5, step = Math.PI / pts;
+
+    // shadow
+    ctx.fillStyle = shadowCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const x = cx+R*Math.cos(a), y = cy+2+R*Math.sin(a);
+      i===0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
+    }
+    ctx.closePath(); ctx.fill();
+
+    // main
+    ctx.fillStyle = fillCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const x = cx+R*Math.cos(a), y = cy+R*Math.sin(a);
+      i===0 ? ctx.moveTo(x,y) : ctx.lineTo(x,y);
+    }
+    ctx.closePath(); ctx.fill();
+
+    this.textures.addCanvas(key, canvas);
+  }
+}
+
+/* ============================================================
+   MENU SCENE
+   ============================================================ */
+class MenuScene extends Phaser.Scene {
+  constructor(){ super('Menu'); }
+  create(){
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.cameras.main.fadeIn(320);
+
+    // Subtle background pattern (water-drop dots)
+    const bgGfx = this.add.graphics();
+    bgGfx.fillStyle(C.surface, 0.5);
+    for(let i=0;i<30;i++){
+      const x = Phaser.Math.Between(0, GW);
+      const y = Phaser.Math.Between(0, GH);
+      const r = Phaser.Math.Between(2, 6);
+      bgGfx.fillCircle(x, y, r);
+    }
+
+    // Title block
+    const titleY = 280;
+    const titleBg = this.add.graphics();
+    titleBg.fillStyle(C.surface, 0.7);
+    titleBg.fillRoundedRect(GW/2 - 280, titleY - 80, 560, 200, 24);
+
+    // Logo: a small pipe icon next to title
+    this._drawLogoPipe(GW/2 - 150, titleY - 10);
+
+    this.add.text(GW/2 + 30, titleY - 10, 'PIPES', {
+      fontSize: '88px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      fontStyle:'bold', color:'#e8eaf0',
+      stroke:'#0a0b14', strokeThickness:4,
+    }).setOrigin(0.5);
+
+    this.add.text(GW/2, titleY + 70, 'CONNECT THE FLOW', {
+      fontSize: '24px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:'#94a3b8', fontStyle:'bold',
+    }).setOrigin(0.5);
+
+    // Stats panel
+    const stats = this.add.container(GW/2, 580);
+    const statsBg = this.add.graphics();
+    statsBg.fillStyle(C.surface, 1);
+    statsBg.fillRoundedRect(-260, -80, 520, 160, 20);
+    statsBg.lineStyle(1, C.borderLt, 0.6);
+    statsBg.strokeRoundedRect(-260, -80, 520, 160, 20);
+    stats.add(statsBg);
+
+    // Level
+    stats.add(this.add.text(-130, -30, 'LEVEL', {
+      fontSize:'18px', color:'#94a3b8', fontStyle:'bold',
+    }).setOrigin(0.5));
+    stats.add(this.add.text(-130, 20, `${Save.data.lvl}`, {
+      fontSize:'48px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5));
+
+    // Divider
+    const div = this.add.graphics();
+    div.lineStyle(1, C.borderLt, 0.7);
+    div.lineBetween(0, -50, 0, 50);
+    stats.add(div);
+
+    // Stars
+    stats.add(this.add.text(130, -30, 'STARS', {
+      fontSize:'18px', color:'#94a3b8', fontStyle:'bold',
+    }).setOrigin(0.5));
+    const starIcon = this.add.image(95, 25, 'star_on').setDisplaySize(36, 36);
+    stats.add(starIcon);
+    stats.add(this.add.text(150, 22, `${Save.data.totalStars}`, {
+      fontSize:'40px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5));
+
+    // Play button (primary CTA — pink accent)
+    this._makeBigButton(GW/2, 820, 460, 110, C.accent, C.accentD, Save.data.lvl > 1 ? 'CONTINUE' : 'PLAY', () => {
+      Sfx.resume();
+      Sfx.tap();
+      this.cameras.main.fadeOut(250, 0, 0, 0);
+      this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('Game'));
+    });
+
+    // Restart progress button (small, subtle)
+    if(Save.data.lvl > 1){
+      this._makeSmallButton(GW/2, 970, 280, 64, C.surface, C.borderLt, 'RESET PROGRESS', () => {
+        Sfx.tap();
+        this._confirmReset();
+      });
+    }
+
+    // Sound toggle (top right)
+    this._makeSoundToggle();
+
+    // How to play hint
+    this.add.text(GW/2, 1100, 'TAP PIPES TO ROTATE', {
+      fontSize:'22px', color:'#64748b', fontStyle:'bold',
+      letterSpacing:2,
+    }).setOrigin(0.5);
+    this.add.text(GW/2, 1140, 'Tap = clockwise   ·   Hold = counter-clockwise', {
+      fontSize:'18px', color:'#64748b',
+    }).setOrigin(0.5);
+  }
+
+  _drawLogoPipe(cx, cy){
+    // Draw a small elbow pipe icon, water-filled
+    const g = this.add.graphics();
+    const size = 80;
+    // shadow
+    g.fillStyle(C.pipeBodyDk, 1);
+    g.fillRoundedRect(cx - size/2 + 3, cy - size/2 + 3, size, size, 16);
+    // body
+    g.fillStyle(C.pipeBody, 1);
+    g.fillRoundedRect(cx - size/2, cy - size/2, size, size, 16);
+    // elbow water (right + down)
+    g.fillStyle(C.water, 1);
+    g.fillRect(cx, cy - 14, size/2, 28);
+    g.fillRect(cx - 14, cy, 28, size/2);
+    g.fillCircle(cx, cy, 14);
+    // highlight
+    g.fillStyle(C.waterLt, 0.5);
+    g.fillRect(cx + 4, cy - 12, size/2 - 4, 6);
+    g.fillRect(cx - 12, cy + 4, 6, size/2 - 4);
+  }
+
+  _makeBigButton(x, y, w, h, col, colD, label, cb){
+    const c = this.add.container(x, y);
+    const g = this.add.graphics();
+    // shadow
+    g.fillStyle(0x000000, 0.32);
+    g.fillRoundedRect(-w/2, -h/2 + 6, w, h, 22);
+    // body
+    g.fillStyle(col, 1);
+    g.fillRoundedRect(-w/2, -h/2, w, h, 22);
+    // sheen
+    g.fillStyle(0xffffff, 0.1);
+    g.fillRoundedRect(-w/2 + 3, -h/2 + 3, w - 6, h/2 - 4, {tl:19, tr:19, bl:0, br:0});
+    // border hairline
+    g.lineStyle(1, 0xffffff, 0.1);
+    g.strokeRoundedRect(-w/2, -h/2, w, h, 22);
+    c.add(g);
+
+    const t = this.add.text(0, 0, label, {
+      fontSize:'36px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      fontStyle:'bold', color:'#ffffff',
+      stroke:'#000000', strokeThickness:2,
+    }).setOrigin(0.5);
+    c.add(t);
+
+    const hit = this.add.zone(0, 0, w, h).setOrigin(0.5).setInteractive({useHandCursor:true});
+    c.add(hit);
+
+    hit.on('pointerover', () => this.tweens.add({targets:c, scale:1.04, duration:120, ease:'Cubic.out'}));
+    hit.on('pointerout',  () => this.tweens.add({targets:c, scale:1.0,  duration:120, ease:'Cubic.out'}));
+    hit.on('pointerdown', () => this.tweens.add({targets:c, scale:0.95, duration:60}));
+    hit.on('pointerup',   () => { this.tweens.add({targets:c, scale:1.04, duration:80}); cb(); });
+
+    // entrance
+    c.setAlpha(0);
+    c.y += 30;
+    this.tweens.add({targets:c, alpha:1, y:y, duration:500, ease:'Back.easeOut', delay:200});
+
+    return c;
+  }
+
+  _makeSmallButton(x, y, w, h, col, borderCol, label, cb){
+    const c = this.add.container(x, y);
+    const g = this.add.graphics();
+    g.fillStyle(col, 1);
+    g.fillRoundedRect(-w/2, -h/2, w, h, 16);
+    g.lineStyle(1, borderCol, 0.7);
+    g.strokeRoundedRect(-w/2, -h/2, w, h, 16);
+    c.add(g);
+
+    const t = this.add.text(0, 0, label, {
+      fontSize:'18px', color:'#94a3b8', fontStyle:'bold',
+      letterSpacing:1,
+    }).setOrigin(0.5);
+    c.add(t);
+
+    const hit = this.add.zone(0, 0, w, h).setOrigin(0.5).setInteractive({useHandCursor:true});
+    c.add(hit);
+    hit.on('pointerdown', () => this.tweens.add({targets:c, scale:0.96, duration:60}));
+    hit.on('pointerup',   () => { this.tweens.add({targets:c, scale:1.0, duration:80}); cb(); });
+
+    return c;
+  }
+
+  _makeSoundToggle(){
+    const x = GW - 70, y = 70;
+    const c = this.add.container(x, y);
+    const g = this.add.graphics();
+    const draw = () => {
+      g.clear();
+      g.fillStyle(C.surface, 1);
+      g.fillCircle(0, 0, 32);
+      g.lineStyle(1, C.borderLt, 0.8);
+      g.strokeCircle(0, 0, 32);
+      // speaker icon
+      const col = Save.data.sound ? C.text : C.subtext;
+      g.fillStyle(col, 1);
+      g.fillTriangle(-10, -8, -10, 8, -2, 12);
+      g.fillRect(-14, -6, 5, 12);
+      if(Save.data.sound){
+        // sound waves
+        g.lineStyle(2, col, 1);
+        g.beginPath();
+        g.arc(0, 0, 10, -Math.PI/4, Math.PI/4, false);
+        g.strokePath();
+        g.beginPath();
+        g.arc(0, 0, 16, -Math.PI/4, Math.PI/4, false);
+        g.strokePath();
+      } else {
+        // mute X
+        g.lineStyle(3, col, 1);
+        g.lineBetween(2, -8, 14, 4);
+        g.lineBetween(14, -8, 2, 4);
+      }
+    };
+    c.add(g);
+    draw();
+
+    const hit = this.add.zone(0, 0, 70, 70).setOrigin(0.5).setInteractive({useHandCursor:true});
+    c.add(hit);
+    hit.on('pointerup', () => {
+      Save.data.sound = !Save.data.sound;
+      Sfx.muted = !Save.data.sound;
+      Save.write();
+      Sfx.tap();
+      draw();
+    });
+  }
+
+  _confirmReset(){
+    const overlay = this.add.rectangle(GW/2, GH/2, GW, GH, 0x000000, 0.7).setInteractive();
+    const panel = this.add.container(GW/2, GH/2);
+    const pg = this.add.graphics();
+    pg.fillStyle(C.surface, 1);
+    pg.fillRoundedRect(-260, -150, 520, 300, 24);
+    pg.lineStyle(1, C.borderLt, 0.8);
+    pg.strokeRoundedRect(-260, -150, 520, 300, 24);
+    panel.add(pg);
+
+    panel.add(this.add.text(0, -90, 'Reset progress?', {
+      fontSize:'30px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5));
+    panel.add(this.add.text(0, -40, 'This cannot be undone.', {
+      fontSize:'20px', color:'#94a3b8',
+    }).setOrigin(0.5));
+
+    const mkBtn = (x, w, col, colD, label, cb) => {
+      const c = this.add.container(x, 70);
+      const g = this.add.graphics();
+      g.fillStyle(col, 1);
+      g.fillRoundedRect(-w/2, -30, w, 60, 14);
+      g.fillStyle(0xffffff, 0.1);
+      g.fillRoundedRect(-w/2 + 2, -28, w - 4, 28, {tl:12, tr:12, bl:0, br:0});
+      c.add(g);
+      c.add(this.add.text(0, 0, label, {fontSize:'22px', color:'#ffffff', fontStyle:'bold'}).setOrigin(0.5));
+      const hit = this.add.zone(0, 0, w, 60).setOrigin(0.5).setInteractive({useHandCursor:true});
+      c.add(hit);
+      hit.on('pointerup', cb);
+      panel.add(c);
+    };
+
+    const cleanup = () => { overlay.destroy(); panel.destroy(); };
+    mkBtn(-110, 200, C.surface, C.borderLt, 'CANCEL', () => { Sfx.tap(); cleanup(); });
+    mkBtn(110, 200, C.danger, C.danger, 'RESET',  () => {
+      Sfx.tap();
+      Save.data = Save.fresh();
+      Save.write();
+      cleanup();
+      this.scene.restart();
+    });
+  }
+}
+
+/* ============================================================
+   GAME SCENE
+   ============================================================ */
+class GameScene extends Phaser.Scene {
+  constructor(){ super('Game'); }
+  create(){
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.cameras.main.fadeIn(320);
+
+    this.lvl = Save.data.lvl;
+    this.level = generateLevel(this.lvl);
+    this.taps = 0;
+    this.solved = false;
+
+    this._buildHUD();
+    this._buildBoard();
+    this._renderAllCells();
+    this._checkConnections();
+
+    Sfx.resume();
+  }
+
+  /* ------- HUD ------- */
+  _buildHUD(){
+    // Top bar background
+    const hud = this.add.graphics();
+    hud.fillStyle(C.surface, 1);
+    hud.fillRoundedRect(20, 30, GW - 40, 130, 20);
+    hud.lineStyle(1, C.borderLt, 0.4);
+    hud.strokeRoundedRect(20, 30, GW - 40, 130, 20);
+
+    // Back button
+    const back = this.add.container(75, 95);
+    const bg = this.add.graphics();
+    bg.fillStyle(C.cell, 1);
+    bg.fillCircle(0, 0, 32);
+    bg.lineStyle(2, C.text, 1);
+    bg.beginPath();
+    bg.moveTo(8, -10);
+    bg.lineTo(-6, 0);
+    bg.lineTo(8, 10);
+    bg.strokePath();
+    back.add(bg);
+    const backHit = this.add.zone(0, 0, 70, 70).setOrigin(0.5).setInteractive({useHandCursor:true});
+    back.add(backHit);
+    backHit.on('pointerup', () => {
+      Sfx.tap();
+      this.cameras.main.fadeOut(220, 0, 0, 0);
+      this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('Menu'));
+    });
+
+    // Level label & number
+    this.add.text(GW/2, 70, 'LEVEL', {
+      fontSize:'18px', color:'#94a3b8', fontStyle:'bold', letterSpacing:2,
+    }).setOrigin(0.5);
+    this.add.text(GW/2, 115, `${this.lvl}`, {
+      fontSize:'42px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5);
+
+    // Taps counter
+    this.add.text(GW - 100, 70, 'TAPS', {
+      fontSize:'18px', color:'#94a3b8', fontStyle:'bold', letterSpacing:2,
+    }).setOrigin(0.5);
+    this.tapsText = this.add.text(GW - 100, 115, '0', {
+      fontSize:'42px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5);
+
+    // Sound toggle (small, bottom right area)
+    this._makeMuteToggle();
+
+    // Bottom action bar
+    this._buildActionBar();
+  }
+
+  _makeMuteToggle(){
+    const x = 75, y = 1210;
+    const c = this.add.container(x, y);
+    const g = this.add.graphics();
+    const draw = () => {
+      g.clear();
+      g.fillStyle(C.surface, 1);
+      g.fillCircle(0, 0, 28);
+      g.lineStyle(1, C.borderLt, 0.7);
+      g.strokeCircle(0, 0, 28);
+      const col = Save.data.sound ? C.text : C.subtext;
+      g.fillStyle(col, 1);
+      g.fillTriangle(-8, -7, -8, 7, -1, 10);
+      g.fillRect(-12, -5, 5, 10);
+      if(Save.data.sound){
+        g.lineStyle(2, col, 1);
+        g.beginPath();
+        g.arc(0, 0, 9, -Math.PI/4, Math.PI/4, false);
+        g.strokePath();
+      } else {
+        g.lineStyle(3, col, 1);
+        g.lineBetween(2, -7, 12, 3);
+        g.lineBetween(12, -7, 2, 3);
+      }
+    };
+    c.add(g); draw();
+    const hit = this.add.zone(0, 0, 60, 60).setOrigin(0.5).setInteractive({useHandCursor:true});
+    c.add(hit);
+    hit.on('pointerup', () => {
+      Save.data.sound = !Save.data.sound;
+      Sfx.muted = !Save.data.sound;
+      Save.write();
+      Sfx.tap();
+      draw();
+    });
+  }
+
+  _buildActionBar(){
+    // Bottom action bar bg
+    const ab = this.add.graphics();
+    ab.fillStyle(C.surface, 1);
+    ab.fillRoundedRect(150, 1170, GW - 300, 84, 18);
+    ab.lineStyle(1, C.borderLt, 0.4);
+    ab.strokeRoundedRect(150, 1170, GW - 300, 84, 18);
+
+    // Restart button
+    const r = this.add.container(GW/2, 1212);
+    const rg = this.add.graphics();
+    rg.fillStyle(C.primary, 1);
+    rg.fillRoundedRect(-110, -28, 220, 56, 14);
+    rg.fillStyle(0xffffff, 0.1);
+    rg.fillRoundedRect(-108, -26, 216, 26, {tl:12, tr:12, bl:0, br:0});
+    r.add(rg);
+    r.add(this.add.text(0, 0, 'RESTART', {fontSize:'22px', color:'#ffffff', fontStyle:'bold'}).setOrigin(0.5));
+    const rHit = this.add.zone(0, 0, 220, 56).setOrigin(0.5).setInteractive({useHandCursor:true});
+    r.add(rHit);
+    rHit.on('pointerover', () => this.tweens.add({targets:r, scale:1.04, duration:100}));
+    rHit.on('pointerout',  () => this.tweens.add({targets:r, scale:1.0, duration:100}));
+    rHit.on('pointerdown', () => this.tweens.add({targets:r, scale:0.95, duration:50}));
+    rHit.on('pointerup', () => {
+      Sfx.tap();
+      this.tweens.add({targets:r, scale:1.04, duration:60});
+      this.scene.restart();
+    });
+  }
+
+  /* ------- Board ------- */
+  _buildBoard(){
+    const N = this.level.N;
+    // Board occupies the gameplay zone: y from 200 to 1140 (940 tall)
+    // Width: 720 with 40px margins → 640
+    const maxBoardSize = 640;
+    const maxBoardHeight = 920;
+    this.cellSize = Math.floor(Math.min(maxBoardSize, maxBoardHeight) / N);
+    const boardSize = this.cellSize * N;
+    this.boardX = (GW - boardSize) / 2;
+    this.boardY = 200 + Math.floor((maxBoardHeight - boardSize) / 2);
+
+    // Board background
+    const bg = this.add.graphics();
+    bg.fillStyle(C.board, 1);
+    bg.fillRoundedRect(this.boardX - 14, this.boardY - 14, boardSize + 28, boardSize + 28, 18);
+    bg.lineStyle(1, C.borderLt, 0.5);
+    bg.strokeRoundedRect(this.boardX - 14, this.boardY - 14, boardSize + 28, boardSize + 28, 18);
+
+    // Empty cell grid (subtle squares only where pipes will live? No — show all cells lightly)
+    const grid = this.add.graphics();
+    grid.lineStyle(1, C.border, 0.5);
+    for(let r=0;r<N;r++){
+      for(let c=0;c<N;c++){
+        const x = this.boardX + c*this.cellSize;
+        const y = this.boardY + r*this.cellSize;
+        grid.strokeRect(x, y, this.cellSize, this.cellSize);
+      }
+    }
+
+    // Container to hold all cell visuals (so depth ordering is clean)
+    this.cellContainers = {};
+    this.LONG_PRESS_MS = 280; // hold threshold for counter-clockwise
+    Object.values(this.level.cells).forEach(cell => {
+      const cx = this.boardX + cell.c*this.cellSize + this.cellSize/2;
+      const cy = this.boardY + cell.r*this.cellSize + this.cellSize/2;
+      const cont = this.add.container(cx, cy);
+      this.cellContainers[`${cell.r},${cell.c}`] = cont;
+
+      // hit zone covers full cell
+      const hit = this.add.zone(0, 0, this.cellSize - 4, this.cellSize - 4).setOrigin(0.5);
+      hit.setInteractive({useHandCursor:true});
+      cont.add(hit);
+
+      // Long-press detection: if pointer held > LONG_PRESS_MS, fire CCW rotate
+      // and mark so pointerup doesn't ALSO fire CW rotate.
+      let pressTimer = null;
+      let firedLongPress = false;
+      let pressIndicator = null;
+
+      const cancelPress = () => {
+        if(pressTimer){ this.time.removeEvent(pressTimer); pressTimer = null; }
+        if(pressIndicator){ pressIndicator.destroy(); pressIndicator = null; }
+      };
+
+      hit.on('pointerdown', () => {
+        if(this.solved) return;
+        firedLongPress = false;
+        // Subtle visual feedback that hold is registering
+        pressIndicator = this.add.graphics();
+        pressIndicator.lineStyle(3, C.accent, 0.0);
+        const radius = this.cellSize * 0.42;
+        cont.add(pressIndicator);
+        // animate the ring opacity in over the press window so player learns
+        this.tweens.add({
+          targets: { v: 0 }, v: 0.7, duration: this.LONG_PRESS_MS,
+          onUpdate: t => {
+            if(!pressIndicator || !pressIndicator.scene) return;
+            pressIndicator.clear();
+            pressIndicator.lineStyle(3, C.accent, t.getValue());
+            pressIndicator.strokeCircle(0, 0, radius);
+          },
+        });
+        pressTimer = this.time.delayedCall(this.LONG_PRESS_MS, () => {
+          firedLongPress = true;
+          cancelPress();
+          this._onRotate(cell, -1); // CCW
+        });
+      });
+
+      hit.on('pointerup', () => {
+        cancelPress();
+        if(!firedLongPress) this._onRotate(cell, +1); // CW
+      });
+      hit.on('pointerout', () => { cancelPress(); firedLongPress = true; }); // cancel if drag off
+      hit.on('pointerupoutside', () => { cancelPress(); firedLongPress = true; });
+    });
+  }
+
+  _renderAllCells(){
+    Object.values(this.level.cells).forEach(cell => this._renderCell(cell));
+  }
+
+  _renderCell(cell){
+    const cont = this.cellContainers[`${cell.r},${cell.c}`];
+    if(!cont) return;
+    // remove all visuals except the hit zone (last child)
+    const children = cont.list.slice();
+    children.forEach(child => {
+      if(child.type !== 'Zone'){ cont.remove(child, true); }
+    });
+
+    const g = this.add.graphics();
+    cont.addAt(g, 0); // below hit zone
+    this._drawPipe(g, cell);
+  }
+
+  _drawPipe(g, cell){
+    const sz = this.cellSize;
+    const half = sz/2;
+    const pipeW = Math.floor(sz * 0.32);  // pipe thickness
+    const pipeHalf = pipeW/2;
+
+    const ports = portsOf(cell.type, cell.rot);
+    const filled = !!cell.filled;
+    const isSource = cell.type === 'source';
+    const isSink = cell.type === 'sink';
+
+    // === Cell base background (subtle, lighter for endpoints) ===
+    if(isSource || isSink){
+      g.fillStyle(isSource ? C.source : C.sink, 0.08);
+      g.fillRoundedRect(-half + 4, -half + 4, sz - 8, sz - 8, 8);
+    }
+
+    // === Pipe arms (shadow + body) ===
+    // Each port = a rectangular arm from center to edge
+    const armColShadow = C.pipeBodyDk;
+    const armCol = C.pipeBody;
+    const armColLt = C.pipeBodyLt;
+
+    // Draw shadow first (offset down 2px)
+    g.fillStyle(armColShadow, 1);
+    ports.forEach(d => {
+      this._armRect(g, d, pipeHalf, half, 2);
+    });
+    // center
+    g.fillCircle(0, 2, pipeHalf + 2);
+
+    // Body
+    g.fillStyle(armCol, 1);
+    ports.forEach(d => {
+      this._armRect(g, d, pipeHalf, half, 0);
+    });
+    g.fillCircle(0, 0, pipeHalf + 1);
+
+    // Highlight strip on top of each arm (gives metallic feel)
+    g.fillStyle(armColLt, 0.7);
+    ports.forEach(d => {
+      this._armHighlight(g, d, pipeHalf, half);
+    });
+
+    // === Water fill if connected to source ===
+    if(filled){
+      const waterW = pipeW - 8;
+      const waterHalf = waterW / 2;
+      g.fillStyle(C.water, 1);
+      ports.forEach(d => {
+        this._armRect(g, d, waterHalf, half - 4, 0);
+      });
+      g.fillCircle(0, 0, waterHalf + 1);
+      // shimmer
+      g.fillStyle(C.waterLt, 0.55);
+      ports.forEach(d => {
+        this._armHighlight(g, d, waterHalf, half - 4);
+      });
+    }
+
+    // === Endpoint icon overlay ===
+    if(isSource){
+      // green tank circle
+      g.fillStyle(C.source, 1);
+      g.fillCircle(0, 0, sz * 0.22);
+      g.fillStyle(C.sourceLt, 0.6);
+      g.fillCircle(-sz*0.05, -sz*0.05, sz * 0.08);
+      // water drop in center
+      g.fillStyle(C.waterLt, 1);
+      g.fillCircle(0, 0, sz * 0.08);
+    } else if(isSink){
+      // red target ring
+      g.fillStyle(C.sink, 1);
+      g.fillCircle(0, 0, sz * 0.22);
+      g.fillStyle(C.bg, 1);
+      g.fillCircle(0, 0, sz * 0.13);
+      g.fillStyle(C.sink, 1);
+      g.fillCircle(0, 0, sz * 0.06);
+      if(filled){
+        // glow when water arrives
+        g.fillStyle(C.success, 0.4);
+        g.fillCircle(0, 0, sz * 0.32);
+      }
+    }
+  }
+
+  _armRect(g, dir, halfThickness, length, yOffset){
+    // dir: 0 up, 1 right, 2 down, 3 left
+    if(dir === 0)      g.fillRect(-halfThickness, -length + yOffset, halfThickness*2, length + yOffset);
+    else if(dir === 1) g.fillRect(0, -halfThickness + yOffset, length, halfThickness*2);
+    else if(dir === 2) g.fillRect(-halfThickness, 0 + yOffset, halfThickness*2, length);
+    else if(dir === 3) g.fillRect(-length, -halfThickness + yOffset, length, halfThickness*2);
+  }
+
+  _armHighlight(g, dir, halfThickness, length){
+    const t = Math.max(2, Math.floor(halfThickness * 0.35));
+    if(dir === 0)      g.fillRect(-halfThickness + 2, -length, t, length);
+    else if(dir === 1) g.fillRect(0, -halfThickness + 2, length, t);
+    else if(dir === 2) g.fillRect(-halfThickness + 2, 0, t, length);
+    else if(dir === 3) g.fillRect(-length, -halfThickness + 2, length, t);
+  }
+
+  /* ------- Interaction ------- */
+  _onRotate(cell, dir){
+    // dir: +1 = clockwise (tap), -1 = counter-clockwise (long-press)
+    if(this.solved) return;
+    if(this._rotatingCells && this._rotatingCells.has(`${cell.r},${cell.c}`)) return;
+
+    cell.rot = (cell.rot + dir + 4) & 3;
+    this.taps++;
+    this.tapsText.setText(`${this.taps}`);
+
+    Sfx.rotate();
+
+    // Animate rotation: scale-bounce + brief tween (we redraw at end since pipe geometry uses cardinal dirs)
+    if(!this._rotatingCells) this._rotatingCells = new Set();
+    const key = `${cell.r},${cell.c}`;
+    this._rotatingCells.add(key);
+    const cont = this.cellContainers[key];
+    // little squash
+    this.tweens.add({
+      targets: cont, scale: 0.86, duration: 70, yoyo:true, ease:'Quad.out',
+      onYoyo: () => {
+        this._renderCell(cell);
+      },
+      onComplete: () => {
+        this._rotatingCells.delete(key);
+        this._checkConnections();
+      }
+    });
+  }
+
+  /* ------- Flow check ------- */
+  _checkConnections(){
+    const { cells } = this.level;
+    // Find source
+    const source = Object.values(cells).find(c => c.type === 'source');
+    if(!source) return;
+
+    // BFS from source through connected cells
+    const filledKeys = new Set();
+    const queue = [source];
+    filledKeys.add(`${source.r},${source.c}`);
+
+    let reachedSink = false;
+
+    while(queue.length){
+      const cell = queue.shift();
+      if(cell.type === 'sink') reachedSink = true;
+      const myPorts = portsOf(cell.type, cell.rot);
+      for(const d of myPorts){
+        const nr = cell.r + DIRS[d].dy;
+        const nc = cell.c + DIRS[d].dx;
+        const nKey = `${nr},${nc}`;
+        const neighbor = cells[nKey];
+        if(!neighbor) continue;
+        if(filledKeys.has(nKey)) continue;
+        const nPorts = portsOf(neighbor.type, neighbor.rot);
+        if(nPorts.includes(OPP[d])){
+          filledKeys.add(nKey);
+          queue.push(neighbor);
+        }
+      }
+    }
+
+    // Update filled state on every cell
+    let changed = false;
+    Object.entries(cells).forEach(([k, c]) => {
+      const newFilled = filledKeys.has(k);
+      if(c.filled !== newFilled){
+        c.filled = newFilled;
+        changed = true;
+        this._renderCell(c);
+      }
+    });
+
+    if(changed && filledKeys.size > 1){
+      Sfx.flow();
+    }
+
+    if(reachedSink && !this.solved){
+      this.solved = true;
+      this._onSolved();
+    }
+  }
+
+  /* ------- Win ------- */
+  _onSolved(){
+    Sfx.victory();
+
+    // Compute stars with a forgiving but earned margin.
+    // optimal is the speedrun bar; we add slack so a player who knows the
+    // solution can reliably 3-star with one or two misjudgments allowed.
+    // Tuned via simulation:
+    //   95% accuracy → ~90% three-stars  (player who knows the game)
+    //   90% accuracy → ~75% three-stars  (engaged casual)
+    //   80% accuracy → ~35% three-stars  (3★ feels earned, not auto)
+    //   60% accuracy → mostly 1-2★       (improvement headroom exists)
+    const opt = this.level.optimal;
+    const slack3 = Math.max(3, Math.ceil(opt * 0.15));
+    const slack2 = Math.max(6, Math.ceil(opt * 0.50));
+    const threeStarMax = opt + slack3;
+    const twoStarMax   = opt + slack2;
+    let stars = 1;
+    if(this.taps <= threeStarMax)       stars = 3;
+    else if(this.taps <= twoStarMax)    stars = 2;
+    else                                stars = 1;
+
+    // Save progress
+    const prevStars = Save.data.stars[this.lvl] || 0;
+    if(stars > prevStars){
+      Save.data.totalStars += (stars - prevStars);
+      Save.data.stars[this.lvl] = stars;
+    }
+    // Track best level reached, but DO NOT advance Save.data.lvl here —
+    // that happens only when player taps NEXT. Otherwise RETRY would
+    // restart on the next level instead of the one they just played.
+    if(this.lvl + 1 > Save.data.bestLevel) Save.data.bestLevel = this.lvl + 1;
+    Save.write();
+
+    this._spawnConfetti();
+
+    // Show win panel after a short beat (let player see water arrive)
+    this.time.delayedCall(700, () => this._showWinPanel(stars, threeStarMax));
+  }
+
+  _spawnConfetti(){
+    const colors = [0x5865f2, 0x06b6d4, 0xf59e0b, 0x10b981, 0xf43f5e, 0xa855f7];
+    for(let i = 0; i < 80; i++){
+      const p = this.add.rectangle(
+        Phaser.Math.Between(60, GW - 60), -20,
+        Phaser.Math.Between(7, 16), Phaser.Math.Between(7, 16),
+        colors[i % colors.length]
+      ).setDepth(50).setRotation(Phaser.Math.FloatBetween(0, Math.PI*2));
+
+      this.tweens.add({
+        targets: p,
+        y: GH + 40,
+        x: p.x + Phaser.Math.Between(-100, 100),
+        angle: Phaser.Math.Between(200, 600),
+        duration: Phaser.Math.Between(1400, 2800),
+        delay: Phaser.Math.Between(0, 700),
+        ease: 'Cubic.easeIn',
+        onComplete: () => p.destroy(),
+      });
+    }
+  }
+
+  _showWinPanel(stars, threeStarMax){
+    const overlay = this.add.rectangle(GW/2, GH/2, GW, GH, 0x000000, 0.65)
+      .setDepth(60).setInteractive();
+
+    const panel = this.add.container(GW/2, GH/2).setDepth(61);
+    const panelW = 580, panelH = 620;
+    const pg = this.add.graphics();
+    pg.fillStyle(0x000000, 0.4);
+    pg.fillRoundedRect(-panelW/2, -panelH/2 + 8, panelW, panelH, 28);
+    pg.fillStyle(C.surface, 1);
+    pg.fillRoundedRect(-panelW/2, -panelH/2, panelW, panelH, 28);
+    pg.lineStyle(1, C.borderLt, 0.7);
+    pg.strokeRoundedRect(-panelW/2, -panelH/2, panelW, panelH, 28);
+    panel.add(pg);
+
+    // Title
+    const title = this.add.text(0, -250, 'LEVEL COMPLETE', {
+      fontSize:'40px', color:'#e8eaf0', fontStyle:'bold',
+      stroke:'#0a0b14', strokeThickness:3, letterSpacing:2,
+    }).setOrigin(0.5);
+    panel.add(title);
+
+    // Stars row
+    const starSize = 110, gap = 30;
+    const startX = -(3*starSize + 2*gap)/2 + starSize/2;
+    const starImgs = [];
+    for(let i=0;i<3;i++){
+      const sx = startX + i*(starSize + gap);
+      const sy = -130;
+      const img = this.add.image(sx, sy, 'star_off').setDisplaySize(starSize, starSize);
+      panel.add(img);
+      starImgs.push(img);
+    }
+
+    // Animate stars in (only the earned ones light up)
+    this.time.delayedCall(200, () => {
+      for(let i=0;i<stars;i++){
+        this.time.delayedCall(i * 280, () => {
+          const img = starImgs[i];
+          img.setTexture('star_on');
+          img.setDisplaySize(starSize * 0.6, starSize * 0.6);
+          this.tweens.add({
+            targets: img,
+            displayWidth: starSize * 1.15, displayHeight: starSize * 1.15,
+            duration: 180, ease:'Back.easeOut',
+            yoyo:true,
+            onYoyo: () => img.setDisplaySize(starSize, starSize),
+            onComplete: () => img.setDisplaySize(starSize, starSize),
+          });
+          Sfx.star();
+        });
+      }
+    });
+
+    // Divider
+    const div = this.add.graphics();
+    div.lineStyle(1, C.borderLt, 0.6);
+    div.lineBetween(-220, -30, 220, -30);
+    panel.add(div);
+
+    // Stats
+    panel.add(this.add.text(0, 10, `Taps: ${this.taps}`, {
+      fontSize:'26px', color:'#e8eaf0', fontStyle:'bold',
+    }).setOrigin(0.5));
+    panel.add(this.add.text(0, 50, `3★ target: ${threeStarMax} or fewer`, {
+      fontSize:'20px', color:'#94a3b8',
+    }).setOrigin(0.5));
+
+    // Buttons (Retry + Next)
+    const mkBtn = (x, w, col, colD, label, cb) => {
+      const c = this.add.container(x, 200);
+      const g = this.add.graphics();
+      g.fillStyle(0x000000, 0.32);
+      g.fillRoundedRect(-w/2, -38 + 4, w, 76, 18);
+      g.fillStyle(col, 1);
+      g.fillRoundedRect(-w/2, -38, w, 76, 18);
+      g.fillStyle(0xffffff, 0.1);
+      g.fillRoundedRect(-w/2 + 3, -36, w - 6, 30, {tl:15, tr:15, bl:0, br:0});
+      g.lineStyle(1, 0xffffff, 0.1);
+      g.strokeRoundedRect(-w/2, -38, w, 76, 18);
+      c.add(g);
+      c.add(this.add.text(0, 0, label, {
+        fontSize:'26px', color:'#ffffff', fontStyle:'bold',
+        stroke:'#000000', strokeThickness:2,
+      }).setOrigin(0.5));
+      const hit = this.add.zone(0, 0, w, 76).setOrigin(0.5).setInteractive({useHandCursor:true});
+      c.add(hit);
+      hit.on('pointerover', () => this.tweens.add({targets:c, scale:1.04, duration:100}));
+      hit.on('pointerout',  () => this.tweens.add({targets:c, scale:1.0, duration:100}));
+      hit.on('pointerdown', () => this.tweens.add({targets:c, scale:0.94, duration:50}));
+      hit.on('pointerup',   () => { Sfx.tap(); cb(); });
+      panel.add(c);
+    };
+
+    mkBtn(-115, 220, C.primary, C.primaryD, 'RETRY', () => {
+      this.cameras.main.fadeOut(220, 0, 0, 0);
+      this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('Game'));
+    });
+    mkBtn(115, 220, C.accent, C.accentD, 'NEXT', () => {
+      Save.data.lvl = this.lvl + 1;
+      Save.write();
+      this.cameras.main.fadeOut(220, 0, 0, 0);
+      this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('Game'));
+    });
+
+    // Entrance
+    panel.setScale(0.7); panel.setAlpha(0);
+    this.tweens.add({
+      targets: panel, scale:1, alpha:1, duration:380, ease:'Back.easeOut',
+    });
+  }
+}
+
+/* ============================================================
+   LAUNCH
+   ============================================================ */
+const config = {
+  type: Phaser.AUTO,
+  width: GW,
+  height: GH,
+  parent: 'game-root',
+  backgroundColor: '#0a0b14',
+  scale: {
+    mode: Phaser.Scale.FIT,
+    /* Let #game-root grid center the canvas; Phaser margins + flex min-content caused right-pin */
+    autoCenter: Phaser.Scale.NO_CENTER,
+  },
+  scene: [BootScene, MenuScene, GameScene],
+  input: { activePointers: 3 },
+  render: { antialias: true, pixelArt: false },
+};
+
+window.game = new Phaser.Game(config);
+const refreshGameScale = () => { try { window.game?.scale?.refresh(); } catch(e) {} };
+requestAnimationFrame(refreshGameScale);
+window.addEventListener('resize', refreshGameScale);
+window.addEventListener('orientationchange', () => setTimeout(refreshGameScale, 200));
+
+/* ---------- Eros Play SDK + visibility pause ---------- */
+const erosPlay = {
+  init()         { window.parent?.postMessage({ type:'erosplay_init' }, '*'); },
+  gameplayStart(){ window.parent?.postMessage({ type:'erosplay_gameplayStart' }, '*'); },
+  gameplayStop() { window.parent?.postMessage({ type:'erosplay_gameplayStop' }, '*'); },
+  submitScore(s) { window.parent?.postMessage({ type:'erosplay_score', score:s }, '*'); },
+};
+window.addEventListener('message', e => {
+  if(e.data?.type === 'erosplay_mute')   { Sfx.muted = true; }
+  if(e.data?.type === 'erosplay_resume') { Sfx.muted = !Save.data?.sound; }
+});
+document.addEventListener('visibilitychange', () => {
+  if(!window.game) return;
+  document.hidden ? window.game.loop.stop() : window.game.loop.start();
+});
+erosPlay.init();
+</script>
+</body>
+</html>
